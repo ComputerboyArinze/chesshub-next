@@ -4,6 +4,8 @@ import { db } from '../lib/supabase';
 
 const kinds = { brilliant: '!! Brilliant', good: '! Good move', blunder: '?? Blunder' };
 const tabs = ['all', 'openings', 'memes', 'gallery'];
+const imageTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+const maxImageBytes = 5 * 1024 * 1024;
 
 export default function Home() {
   const [user, setUser] = useState(null);
@@ -11,7 +13,13 @@ export default function Home() {
   const [tab, setTab] = useState('all');
   const [error, setError] = useState('');
 
-  const ok = ({ data, error }) => { setError(error?.message || ''); if (error) throw error; return data; };
+  const ok = ({ data, error }) => { if (error) throw error; return data; };
+
+  // Every action goes through here, so a failure is shown instead of left uncaught.
+  async function run(action) {
+    setError('');
+    try { await action(); } catch (e) { setError(e.message || 'Something went wrong.'); }
+  }
 
   async function load() {
     setPosts(ok(await db.from('posts')
@@ -20,51 +28,66 @@ export default function Home() {
   }
 
   useEffect(() => {
-    load();
+    run(load);
     const { data } = db.auth.onAuthStateChange((_, s) => setUser(s?.user ?? null));
     return () => data.subscription.unsubscribe();
   }, []);
 
-  async function signIn(e) {
+  function signIn(e) {
     e.preventDefault();
     const up = e.nativeEvent.submitter.value === 'up';
     const { email, password, username } = Object.fromEntries(new FormData(e.target));
-    const d = ok(up
-      ? await db.auth.signUp({ email, password, options: { data: { username: username.trim() || 'player' } } })
-      : await db.auth.signInWithPassword({ email, password }));
-    if (!d.session) setError('Check your email to confirm your account.');
+    run(async () => {
+      let res;
+      if (up) {
+        res = await db.auth.signUp({ email, password, options: { data: { username: username.trim() } } });
+        // The database reports a taken username as a generic "Database error saving new user".
+        if (res.error?.message.includes('Database error')) throw new Error('Could not create account. That username may be taken.');
+      } else {
+        res = await db.auth.signInWithPassword({ email, password });
+      }
+      if (!ok(res).session) setError('Check your email to confirm your account.');
+    });
   }
 
-  async function createPost(e) {
+  function createPost(e) {
     e.preventDefault();
     const form = e.target, btn = e.nativeEvent.submitter;
     const { body, topic, file } = Object.fromEntries(new FormData(form));
-    btn.disabled = true;
-    try {
-      let image_url = null;
-      if (file.size) {
-        const path = `${user.id}/${crypto.randomUUID()}`;
-        ok(await db.storage.from('images').upload(path, file));
-        image_url = db.storage.from('images').getPublicUrl(path).data.publicUrl;
-      }
-      ok(await db.from('posts').insert({ body: body.trim(), topic, image_url }));
-      form.reset();
-      await load();
-    } finally { btn.disabled = false; }
+    run(async () => {
+      if (file.size && !imageTypes.includes(file.type)) throw new Error('Use a JPG, PNG, GIF or WebP image.');
+      if (file.size > maxImageBytes) throw new Error('Image must be 5 MB or smaller.');
+      btn.disabled = true;
+      try {
+        let image_url = null;
+        if (file.size) {
+          const path = `${user.id}/${crypto.randomUUID()}`;
+          ok(await db.storage.from('images').upload(path, file));
+          image_url = db.storage.from('images').getPublicUrl(path).data.publicUrl;
+        }
+        ok(await db.from('posts').insert({ body: body.trim(), topic, image_url }));
+        form.reset();
+        await load();
+      } finally { btn.disabled = false; }
+    });
   }
 
-  async function react(post_id, kind) {
+  function react(post_id, kind) {
     if (!user) return setError('Log in to react.');
-    ok(await db.from('reactions').upsert({ post_id, user_id: user.id, kind }));
-    load();
+    run(async () => {
+      ok(await db.from('reactions').upsert({ post_id, user_id: user.id, kind }));
+      await load();
+    });
   }
 
-  async function comment(e, post_id) {
+  function comment(e, post_id) {
     e.preventDefault();
     const form = e.target;
-    ok(await db.from('comments').insert({ post_id, body: form.body.value.trim() }));
-    form.reset();
-    load();
+    run(async () => {
+      ok(await db.from('comments').insert({ post_id, body: form.body.value.trim() }));
+      form.reset();
+      await load();
+    });
   }
 
   const list = posts.filter(p => tab === 'all' || (tab === 'gallery' ? p.image_url : p.topic === tab));
@@ -80,7 +103,7 @@ export default function Home() {
         <form className="card" onSubmit={createPost}>
           <textarea name="body" rows="3" placeholder="Share a hot take or write-up" required maxLength="5000" />
           <select name="topic"><option value="general">General</option><option value="openings">Openings</option><option value="memes">Memes</option></select>
-          <input name="file" type="file" accept="image/*" />
+          <input name="file" type="file" accept={imageTypes.join()} />
           <button className="main">Create post</button>
         </form>
       ) : (
